@@ -382,8 +382,12 @@ class TestEpg(unittest.TestCase):
                        "--cg-days-future", "2", "--workers", "4"])
         self.assertEqual(rc, 0)
         wb = load_workbook(tmp / "epg.xlsx")
-        self.assertEqual(wb.sheetnames, ["Overview", "Issues", "EPG"])
-        ov, ws = wb["Overview"], wb["EPG"]
+        self.assertEqual(wb.sheetnames[:2], ["Overview", "Issues"])
+        ov = wb["Overview"]
+
+        def target(cell):  # follow an internal hyperlink to the cell it points at
+            sheet, ref = cell.hyperlink.location.rsplit("!", 1)
+            return wb[sheet.strip("'").replace("''", "'")][ref]
         head = [c.value for c in ov[5]]
         rows = {r[1]: dict(zip(head, r)) for r in ov.iter_rows(min_row=6, values_only=True) if r[1]}
         self.assertEqual(rows["One"]["Gaps"], 0)                 # A177-conformant server: no gaps
@@ -394,11 +398,12 @@ class TestEpg(unittest.TestCase):
         self.assertIn("missing from the request in which they start", rows["Radio Three"]["Remarks"])
         self.assertIsNone(rows["One"]["Remarks"])
         self.assertIn("no content guide source", rows["ARD Nord"]["Remarks"])
-        # every overview link jumps to the header of its block
+        # one sheet per service; every overview link jumps to the title of the service's sheet
+        self.assertEqual(len(wb.sheetnames), 2 + len(rows))
         for r in range(6, 6 + len(rows)):
             c = ov.cell(r, 2)
-            target = ws[c.hyperlink.location.split("!")[1]].value
-            self.assertTrue(target.endswith(c.value), (c.value, target))
+            self.assertTrue(target(c).value.endswith(c.value), (c.value, target(c).value))
+        ws = wb[target(ov.cell(6 + list(rows).index("Radio Three"), 2)).parent.title]
         self.assertTrue([r for r in ws.iter_rows(values_only=True) if r and r[0] == "Server:"])
         # Issues sheet: one row per gap/overlap, each link points at that row in the EPG sheet
         isx = wb["Issues"]
@@ -407,14 +412,16 @@ class TestEpg(unittest.TestCase):
         self.assertTrue(issue_rows)
         for r in issue_rows:
             kind = isx.cell(r, 3).value
-            target = ws[isx.cell(r, 12).hyperlink.location.split("!")[1]]
-            label = ws.cell(target.row, 5).value
+            t = target(isx.cell(r, 12))
+            sheet = t.parent
+            self.assertTrue(sheet.title.endswith(isx.cell(r, 2).value[:20]) or isx.cell(r, 2).value in sheet["A1"].value)
             if kind == "overlap":
-                self.assertEqual(ws.cell(target.row, 8).value.split()[0], "overlap")
+                self.assertEqual(sheet.cell(t.row, 8).value.split()[0], "overlap")
             else:
-                self.assertTrue(label.startswith("—"), (kind, label))
-            self.assertEqual(target.value, isx.cell(r, 4).value)                  # same start date/time
-        gap_rows = [r for r in ws.iter_rows(values_only=True) if r[4] == "— gap —"]
+                self.assertEqual(sheet.cell(t.row, 5).value, f"— {kind} —")
+                self.assertEqual(sheet.cell(t.row, 1).fill.fgColor.rgb[-6:], "FFC7CE")   # gap rows are red
+            self.assertEqual(t.value, isx.cell(r, 4).value)                         # same start date/time
+        gap_rows = [r for r in ws.iter_rows(values_only=True) if len(r) > 4 and str(r[4]).startswith("— ")]
         self.assertTrue(gap_rows)
         self.assertTrue(all(r[0] and r[1] and r[2] for r in gap_rows))
 

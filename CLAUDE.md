@@ -59,8 +59,8 @@ checks/
   refval.py       optional: DVB-I reference validator via REST (POST, line → service mapping)
 report/           build_view() → Jinja2 template report.html.j2; JSON; CSV (; + BOM)
 epg.py            `dvbi-check epg`: all schedule entries per service → Excel (Overview, Issues =
-                  every gap/overlap via issues_of(), EPG blocks; openpyxl write-only mode for flat
-                  memory); reuses schedule_blocks()/events_of() from contentguide
+                  every gap/overlap via issues_of(), one sheet per service with gaps as red rows;
+                  openpyxl write-only mode for flat memory); reuses schedule_blocks()/events_of()
 ```
 
 Each module exports `run(ctx: Context) -> ModuleResult`. Network modules set `res.skipped`

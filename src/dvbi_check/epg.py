@@ -297,7 +297,6 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
         "sub": (Font(italic=True, color="404040"), fill("D9E1F2")),
         "head": (Font(bold=True), fill("BFBFBF")),
         "gap": (Font(bold=True, color="9C0006"), fill("FFC7CE")),
-        "small": (Font(color="7F6000"), fill("FFEB9C")),
         "overlap": (Font(bold=True, color="833C0B"), fill("F8CBAD")),
         "no": (Font(color="9C0006"), fill("FFC7CE")),
         "na": (Font(color="7F7F7F", italic=True), None),
@@ -307,13 +306,16 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
     wb = Workbook(write_only=True)
     ov = wb.create_sheet("Overview")
     isx = wb.create_sheet("Issues")
-    ws = wb.create_sheet("EPG")
-    for sheet in (ov, isx, ws):  # print: landscape, all columns on one page width
+
+    def page_setup(sheet):  # print: landscape, all columns on one page width
         sheet.page_setup.orientation = "landscape"
         sheet.page_setup.paperSize = "9"  # A4
         sheet.sheet_properties.pageSetUpPr.fitToPage = True
         sheet.page_setup.fitToWidth = 1
         sheet.page_setup.fitToHeight = 0
+
+    page_setup(ov)
+    page_setup(isx)
 
     def cell(sheet, value, style=None, fmt=None, link=None, wrap=False):
         c = WriteOnlyCell(sheet, value=value)
@@ -334,37 +336,45 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
     def local(dt: datetime) -> datetime:
         return dt.astimezone(tz).replace(tzinfo=None)
 
-    # Layout first, so that the overview can link to each block's row in the EPG sheet.
-    starts, firsts, row = [], [], 1
+    def banner(sheet, text, style, width):  # styled across the full width, so the text stays readable
+        return [cell(sheet, text, style)] + [cell(sheet, None, style) for _ in range(width - 1)]
+
+    # One sheet per service. Names: "<LCN> <service>", at most 31 characters, unique, no []:*?/\
+    names, used = [], set()
     for se in result:
-        starts.append(row)
-        firsts.append(row + 3 + len(se.errors[:5]) + len(se.notes))   # first data row of the block
-        row += 3 + len(se.errors[:5]) + len(se.notes) + max(len(se.rows), 1) + 1
+        base = re.sub(r"[\[\]:*?/\\]", "-", f"{se.lcn} {se.name}" if se.lcn is not None else se.name)[:31].strip(" '") or "Service"
+        name, k = base, 2
+        while name.lower() in used or name.lower() in ("overview", "issues"):
+            suffix = f" ({k})"
+            name, k = base[:31 - len(suffix)] + suffix, k + 1
+        used.add(name.lower())
+        names.append(name)
+
+    def ref(name: str, row: int) -> str:
+        return "'" + name.replace("'", "''") + f"'!A{row}"
+
+    # first data row in each service sheet: banner, sub line, errors, notes, header
+    firsts = [4 + len(se.errors[:5]) + len(se.notes) for se in result]
 
     # ---------------- overview
     for i, w in enumerate([8, 34, 12, 14, 14, 12, 12, 14, 12, 14, 9, 60], start=1):
         ov.column_dimensions[chr(64 + i)].width = w
     ncol = 12
-
-    def banner(sheet, text, style, width):  # styled across the full width, so the text stays readable
-        return [cell(sheet, text, style)] + [cell(sheet, None, style) for _ in range(width - 1)]
-
     ov.append(banner(ov, f"EPG analysis · {doc.name}", "block", ncol))
     ov.append(banner(ov, f"Period {local(range_start):%Y-%m-%d} – {local(range_end) - timedelta(minutes=1):%Y-%m-%d} "
                          f"({cfg.cg_timezone}), requests of {cfg.cg_window_hours} h (A177 6.5.2.1)"
                          f"{' with inclusive=true' if cfg.cg_inclusive else ''} · "
-                         f"created {datetime.now(tz):%Y-%m-%d %H:%M}", "sub", ncol))
-    ov.append([cell(ov, "Legend:"), cell(ov, f"gap > {gap_min} min", "gap"),
-               cell(ov, f"gap ≤ {gap_min} min", "small"), cell(ov, "overlap", "overlap"),
+                         f"created {datetime.now(tz):%Y-%m-%d %H:%M} · one sheet per service", "sub", ncol))
+    ov.append([cell(ov, "Legend:"), cell(ov, "gap (any length)", "gap"), cell(ov, "overlap", "overlap"),
                cell(ov, "synopsis / image missing", "no")])
     ov.append([])
     heads = ["LCN", "Service", "Entries", "Gaps", "Gap (min)", "Small gaps", "Overlaps", "Coverage",
              "Synopsis", "Preview image", "No PI", "Remarks"]
     ov.append([cell(ov, h, "head") for h in heads])
     ov.freeze_panes = "C6"
-    for n, (se, r0) in enumerate(zip(result, starts)):
+    for n, (se, name) in enumerate(zip(result, names)):
         s = se.summary(range_start, range_end, gap_min)
-        link = (f"B{6 + n}", f"'EPG'!A{r0}")
+        link = (f"B{6 + n}", ref(name, 1))
         remarks = "; ".join(se.errors[:2]) + (f" (+{len(se.errors) - 2} more)" if len(se.errors) > 2 else "")
         remarks = "; ".join(x for x in [remarks] + se.notes if x)
         ov.append([
@@ -372,7 +382,7 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
             cell(ov, s["entries"]),
             cell(ov, s["gaps"], "gap" if s["gaps"] else None),
             cell(ov, s["gap_minutes"], "gap" if s["gaps"] else None),
-            cell(ov, s["small_gaps"], "small" if s["small_gaps"] else None),
+            cell(ov, s["small_gaps"], "gap" if s["small_gaps"] else None),
             cell(ov, s["overlaps"], "overlap" if s["overlaps"] else None),
             cell(ov, s["coverage"], "gap" if se.rows and s["coverage"] < cfg.cg_min_coverage else None, "0.0%"),
             cell(ov, s["synopsis"], "no" if s["synopsis"] is not None and s["synopsis"] < 1 else None, "0%"),
@@ -381,15 +391,16 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
             cell(ov, remarks, "err" if se.errors else ("overlap" if se.notes else None)),
         ])
 
-    # ---------------- issues: every gap and overlap as one row, linked to its place in the EPG sheet
+    # ---------------- issues: every gap and overlap as one row, linked to its place in the service sheet
     icols = [("LCN", 6), ("Service", 30), ("Type", 16), ("Date", 16), ("From", 8), ("To", 8), ("Minutes", 9),
              ("Before / overlapped programme", 38), ("Ends", 8), ("After / overlapping programme", 38),
-             ("Starts", 8), ("EPG", 7)]
+             ("Starts", 8), ("Go to", 7)]
     for i, (_, w) in enumerate(icols, start=1):
         isx.column_dimensions[chr(64 + i)].width = w
-    all_issues = [(se, first, iss) for se, first in zip(result, firsts) for iss in issues_of(se, gap_min)]
+    all_issues = [(se, name, first, iss) for se, name, first in zip(result, names, firsts)
+                  for iss in issues_of(se, gap_min)]
     counts: dict = {}
-    for _, _, iss in all_issues:
+    for *_, iss in all_issues:
         counts[iss.kind] = counts.get(iss.kind, 0) + 1
     isx.append(banner(isx, f"Gaps and overlaps · {doc.name}", "block", len(icols)))
     isx.append(banner(isx, ", ".join(f"{n} × {k}" for k, n in sorted(counts.items())) or "no gaps or overlaps",
@@ -401,30 +412,30 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
     isx.freeze_panes = "C5"
     if all_issues:
         isx.auto_filter.ref = f"A4:{chr(64 + len(icols))}{4 + len(all_issues)}"
-    kind_style = {"gap": "gap", "small gap": "small", "overlap": "overlap",
-                  "no data at start": "na", "no data at end": "na", "no data": "err"}
-    for n, (se, first, iss) in enumerate(all_issues):
-        stl = kind_style[iss.kind]
+    for n, (se, name, first, iss) in enumerate(all_issues):
+        stl = "overlap" if iss.kind == "overlap" else ("err" if iss.kind == "no data" else "gap")
         a, b = local(iss.start), local(iss.end)
-        bt = iss.before.title if iss.before else None
-        at = iss.after.title if iss.after else None
         isx.append([
             cell(isx, se.lcn), cell(isx, se.name), cell(isx, iss.kind, stl),
             cell(isx, a, None, "yyyy-mm-dd ddd"), cell(isx, a, None, "hh:mm"), cell(isx, b, None, "hh:mm"),
             cell(isx, round(iss.minutes), stl),
-            cell(isx, bt), cell(isx, local(iss.before.end) if iss.before else None, None, "hh:mm"),
-            cell(isx, at), cell(isx, local(iss.after.start) if iss.after else None, None, "hh:mm"),
-            cell(isx, "→ row", link=(f"L{5 + n}", f"'EPG'!A{first + iss.row}")),
+            cell(isx, iss.before.title if iss.before else None),
+            cell(isx, local(iss.before.end) if iss.before else None, None, "hh:mm"),
+            cell(isx, iss.after.title if iss.after else None),
+            cell(isx, local(iss.after.start) if iss.after else None, None, "hh:mm"),
+            cell(isx, "→ row", link=(f"L{5 + n}", ref(name, first + iss.row))),
         ])
 
-    # ---------------- EPG blocks
-    for i, (_, w) in enumerate(COLUMNS, start=1):
-        ws.column_dimensions[chr(64 + i)].width = w
-    for se in result:
+    # ---------------- one sheet per service; every gap row red, overlaps orange
+    for se, name, first in zip(result, names, firsts):
+        ws = wb.create_sheet(name)
+        page_setup(ws)
+        for i, (_, w) in enumerate(COLUMNS, start=1):
+            ws.column_dimensions[chr(64 + i)].width = w
         s = se.summary(range_start, range_end, gap_min)
         lcn = f"LCN {se.lcn} · " if se.lcn is not None else ""
         ws.append(banner(ws, f"{lcn}{se.name}", "block", len(COLUMNS)))
-        sub = (f"{se.uid} · sid {se.sid or '–'} · {s['entries']} entries, {s['gaps']} gaps "
+        sub = (f"{se.uid} · sid {se.sid or '–'} · {s['entries']} entries, {s['gaps'] + s['small_gaps']} gaps "
                f"({s['gap_minutes']} min), {s['overlaps']} overlaps · {se.endpoint or 'no endpoint'}")
         ws.append(banner(ws, sub, "sub", len(COLUMNS)))
         for err in se.errors[:5]:
@@ -433,17 +444,18 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
         for note in se.notes:
             ws.append([cell(ws, "Server:", "overlap"), None, None, None, cell(ws, note, "overlap")])
         ws.append([cell(ws, h, "head") for h, _ in COLUMNS])
+        ws.freeze_panes = f"A{first}"
+        kinds = {i.row: i.kind for i in issues_of(se, gap_min)}
         if not se.rows:
             ws.append([cell(ws, "no entries", "na")])
-        for r in se.rows:
+        for idx, r in enumerate(se.rows):
             a, b = local(r.start), local(r.end)
             if isinstance(r, Gap):
-                style = "gap" if r.minutes > gap_min else "small"
-                label = "no data" if not se.entries else ("gap" if r.minutes > gap_min else "small gap")
-                ws.append([cell(ws, a, style, "yyyy-mm-dd ddd"), cell(ws, a, style, "hh:mm"),
-                           cell(ws, b, style, "hh:mm"), cell(ws, round(r.minutes), style),
-                           cell(ws, f"— {label} —", style), cell(ws, None, style), cell(ws, None, style),
-                           cell(ws, f"{label} {r.minutes:.0f} min", style), cell(ws, None, style)])
+                label = kinds.get(idx, "gap")
+                ws.append([cell(ws, a, "gap", "yyyy-mm-dd ddd"), cell(ws, a, "gap", "hh:mm"),
+                           cell(ws, b, "gap", "hh:mm"), cell(ws, round(r.minutes), "gap"),
+                           cell(ws, f"— {label} —", "gap"), cell(ws, None, "gap"), cell(ws, None, "gap"),
+                           cell(ws, f"{label} {r.minutes:.0f} min", "gap"), cell(ws, None, "gap")])
                 continue
             ov_style = "overlap" if r.status == "overlap" else None
 
@@ -454,10 +466,9 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
 
             status = f"overlap {r.overlap_min:.0f} min" if r.status == "overlap" else "ok"
             ws.append([cell(ws, a, ov_style, "yyyy-mm-dd ddd"), cell(ws, a, ov_style, "hh:mm"),
-                       cell(ws, b, None, "hh:mm"), cell(ws, round((r.end - r.start).total_seconds() / 60)),
-                       cell(ws, r.title), yn(r.synopsis), yn(r.image), cell(ws, status, ov_style),
+                       cell(ws, b, ov_style, "hh:mm"), cell(ws, round((r.end - r.start).total_seconds() / 60), ov_style),
+                       cell(ws, r.title, ov_style), yn(r.synopsis), yn(r.image), cell(ws, status, ov_style),
                        cell(ws, r.crid)])
-        ws.append([])
     path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
     return path

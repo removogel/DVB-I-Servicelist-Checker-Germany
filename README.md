@@ -87,16 +87,16 @@ Writes `dvbi-epg-<date>.xlsx` with the same content guide requests as the `cg` m
 
 - **Overview** – one row per service (ordered by LCN): entries, gaps (> `--gap-minutes`, default 5)
   with total minutes, small gaps, overlaps, coverage, share with synopsis and preview image,
-  failed requests. The service name links to its block.
+  failed requests. The service name links to its sheet.
 - **Issues** – every gap and overlap as one row (filterable): service, type (gap, small gap,
   overlap, no data at start/end of the period, no data at all), date, from, to, minutes, the
   programme before and after (or the two overlapping programmes) and a link to the row in the
-  EPG sheet.
-- **EPG** – one block per service with every entry: date, start, end, duration, title, synopsis
-  and preview image (yes / no / "no PI" if the ProgramInformation is missing), status, CRID.
-  Gaps are inserted as their own rows (red; yellow if ≤ `--gap-minutes`), overlapping entries
-  are orange, missing synopsis or image red. A "Server:" line notes programmes the server left out
-  of the request in which they start, and servers that ignore `inclusive=true`.
+  service's sheet.
+- **One sheet per service** (named `<LCN> <service>`) with every entry: date, start, end,
+  duration, title, synopsis and preview image (yes / no / "no PI" if the ProgramInformation is
+  missing), status, CRID. Every gap is inserted as its own **red** row with its type and length,
+  overlapping entries are orange, missing synopsis or image red. A "Server:" line notes programmes
+  the server left out of the request in which they start, and servers that ignore `inclusive=true`.
 
 Output of `run` in `--out` (default `dvbi-report/`):
 

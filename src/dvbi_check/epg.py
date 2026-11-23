@@ -234,6 +234,46 @@ def collect(location: str, cfg: Config, services: str | None = None,
     return doc, result, range_start, range_end
 
 
+# ------------------------------------------------------------------ issues
+@dataclass
+class Issue:
+    kind: str                  # gap | small gap | overlap | no data at start | no data at end | no data
+    start: datetime
+    end: datetime
+    minutes: float
+    before: Entry | None       # programme before the gap / the programme overlapped
+    after: Entry | None        # programme after the gap / the overlapping programme
+    row: int                   # index into ServiceEpg.rows (for the link into the EPG sheet)
+
+
+def issues_of(se: ServiceEpg, gap_min: float) -> list[Issue]:
+    """Every gap and overlap of a service in chronological order, with its neighbours."""
+    out: list[Issue] = []
+    rows = se.rows
+    if not se.entries:
+        if rows:
+            g = rows[0]
+            out.append(Issue("no data", g.start, g.end, g.minutes, None, None, 0))
+        return out
+    last: Entry | None = None          # entry with the latest end so far
+    for i, r in enumerate(rows):
+        if isinstance(r, Gap):
+            nxt = next((x for x in rows[i + 1:] if isinstance(x, Entry)), None)
+            if last is None:
+                kind = "no data at start"
+            elif nxt is None:
+                kind = "no data at end"
+            else:
+                kind = "gap" if r.minutes > gap_min else "small gap"
+            out.append(Issue(kind, r.start, r.end, r.minutes, last, nxt, i))
+            continue
+        if r.status == "overlap" and last is not None:
+            out.append(Issue("overlap", r.start, min(last.end, r.end), r.overlap_min, last, r, i))
+        if last is None or r.end > last.end:
+            last = r
+    return out
+
+
 # ------------------------------------------------------------------ workbook
 COLUMNS = [("Date", 16), ("Start", 8), ("End", 8), ("Duration (min)", 9), ("Title", 46),
            ("Synopsis", 9), ("Image", 9), ("Status", 22), ("CRID", 44)]
@@ -266,8 +306,9 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
 
     wb = Workbook(write_only=True)
     ov = wb.create_sheet("Overview")
+    isx = wb.create_sheet("Issues")
     ws = wb.create_sheet("EPG")
-    for sheet in (ov, ws):  # print: landscape, all columns on one page width
+    for sheet in (ov, isx, ws):  # print: landscape, all columns on one page width
         sheet.page_setup.orientation = "landscape"
         sheet.page_setup.paperSize = "9"  # A4
         sheet.sheet_properties.pageSetUpPr.fitToPage = True
@@ -294,9 +335,10 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
         return dt.astimezone(tz).replace(tzinfo=None)
 
     # Layout first, so that the overview can link to each block's row in the EPG sheet.
-    starts, row = [], 1
+    starts, firsts, row = [], [], 1
     for se in result:
         starts.append(row)
+        firsts.append(row + 3 + len(se.errors[:5]) + len(se.notes))   # first data row of the block
         row += 3 + len(se.errors[:5]) + len(se.notes) + max(len(se.rows), 1) + 1
 
     # ---------------- overview
@@ -337,6 +379,42 @@ def write_workbook(path: Path, doc: ServiceListDoc, result: list[ServiceEpg], ra
             cell(ov, s["image"], "no" if s["image"] is not None and s["image"] < 1 else None, "0%"),
             cell(ov, s["no_pi"], "no" if s["no_pi"] else None),
             cell(ov, remarks, "err" if se.errors else ("overlap" if se.notes else None)),
+        ])
+
+    # ---------------- issues: every gap and overlap as one row, linked to its place in the EPG sheet
+    icols = [("LCN", 6), ("Service", 30), ("Type", 16), ("Date", 16), ("From", 8), ("To", 8), ("Minutes", 9),
+             ("Before / overlapped programme", 38), ("Ends", 8), ("After / overlapping programme", 38),
+             ("Starts", 8), ("EPG", 7)]
+    for i, (_, w) in enumerate(icols, start=1):
+        isx.column_dimensions[chr(64 + i)].width = w
+    all_issues = [(se, first, iss) for se, first in zip(result, firsts) for iss in issues_of(se, gap_min)]
+    counts: dict = {}
+    for _, _, iss in all_issues:
+        counts[iss.kind] = counts.get(iss.kind, 0) + 1
+    isx.append(banner(isx, f"Gaps and overlaps · {doc.name}", "block", len(icols)))
+    isx.append(banner(isx, ", ".join(f"{n} × {k}" for k, n in sorted(counts.items())) or "no gaps or overlaps",
+                      "sub", len(icols)))
+    isx.append([cell(isx, "gap = no programme between two entries; small gap ≤ "
+                          f"{gap_min} min; no data at start/end = schedule begins later / ends earlier "
+                          "than the period; overlap = programme starts before the previous one ends", "na")])
+    isx.append([cell(isx, h, "head") for h, _ in icols])
+    isx.freeze_panes = "C5"
+    if all_issues:
+        isx.auto_filter.ref = f"A4:{chr(64 + len(icols))}{4 + len(all_issues)}"
+    kind_style = {"gap": "gap", "small gap": "small", "overlap": "overlap",
+                  "no data at start": "na", "no data at end": "na", "no data": "err"}
+    for n, (se, first, iss) in enumerate(all_issues):
+        stl = kind_style[iss.kind]
+        a, b = local(iss.start), local(iss.end)
+        bt = iss.before.title if iss.before else None
+        at = iss.after.title if iss.after else None
+        isx.append([
+            cell(isx, se.lcn), cell(isx, se.name), cell(isx, iss.kind, stl),
+            cell(isx, a, None, "yyyy-mm-dd ddd"), cell(isx, a, None, "hh:mm"), cell(isx, b, None, "hh:mm"),
+            cell(isx, round(iss.minutes), stl),
+            cell(isx, bt), cell(isx, local(iss.before.end) if iss.before else None, None, "hh:mm"),
+            cell(isx, at), cell(isx, local(iss.after.start) if iss.after else None, None, "hh:mm"),
+            cell(isx, "→ row", link=(f"L{5 + n}", f"'EPG'!A{first + iss.row}")),
         ])
 
     # ---------------- EPG blocks

@@ -347,6 +347,30 @@ class TestEpg(unittest.TestCase):
         gaps = [r.minutes for r in rows if isinstance(r, Gap)]
         self.assertEqual(gaps, [2, 60, 120])                                     # small gap, gap, trailing gap
 
+    def test_issues(self):
+        from dvbi_check.epg import Entry, ServiceEpg, analyse, issues_of
+        tz = ZoneInfo("Europe/Berlin")
+        d0 = datetime(2026, 11, 23, tzinfo=tz)
+
+        def e(h, m, dur, title):
+            s = d0 + timedelta(hours=h, minutes=m)
+            return Entry(s, s + timedelta(minutes=dur), f"crid://example.org/{h}{m}", title)
+
+        se = ServiceEpg("tag:example.org,2026:a", "A", 1)
+        se.rows = analyse([e(1, 0, 330, "Repeat"), e(6, 30, 60, "Morning"), e(7, 30, 30, "News"),
+                           e(8, 2, 58, "Magazine"), e(8, 40, 90, "Docu"), e(11, 0, 60, "Talk")],
+                          d0, d0 + timedelta(days=1))
+        got = [(i.kind, round(i.minutes), i.before and i.before.title, i.after and i.after.title)
+               for i in issues_of(se, 5)]
+        self.assertEqual(got, [("no data at start", 60, None, "Repeat"),
+                               ("small gap", 2, "News", "Magazine"),
+                               ("overlap", 20, "Magazine", "Docu"),
+                               ("gap", 50, "Docu", "Talk"),
+                               ("no data at end", 720, "Talk", None)])
+        empty = ServiceEpg("tag:example.org,2026:b", "B", 2)
+        empty.rows = analyse([], d0, d0 + timedelta(days=1))
+        self.assertEqual([i.kind for i in issues_of(empty, 5)], ["no data"])
+
     def test_workbook(self):
         from openpyxl import load_workbook
         from dvbi_check.cli import main
@@ -358,7 +382,7 @@ class TestEpg(unittest.TestCase):
                        "--cg-days-future", "2", "--workers", "4"])
         self.assertEqual(rc, 0)
         wb = load_workbook(tmp / "epg.xlsx")
-        self.assertEqual(wb.sheetnames, ["Overview", "EPG"])
+        self.assertEqual(wb.sheetnames, ["Overview", "Issues", "EPG"])
         ov, ws = wb["Overview"], wb["EPG"]
         head = [c.value for c in ov[5]]
         rows = {r[1]: dict(zip(head, r)) for r in ov.iter_rows(min_row=6, values_only=True) if r[1]}
@@ -376,6 +400,20 @@ class TestEpg(unittest.TestCase):
             target = ws[c.hyperlink.location.split("!")[1]].value
             self.assertTrue(target.endswith(c.value), (c.value, target))
         self.assertTrue([r for r in ws.iter_rows(values_only=True) if r and r[0] == "Server:"])
+        # Issues sheet: one row per gap/overlap, each link points at that row in the EPG sheet
+        isx = wb["Issues"]
+        self.assertEqual([c.value for c in isx[4]][:3], ["LCN", "Service", "Type"])
+        issue_rows = list(range(5, isx.max_row + 1))
+        self.assertTrue(issue_rows)
+        for r in issue_rows:
+            kind = isx.cell(r, 3).value
+            target = ws[isx.cell(r, 12).hyperlink.location.split("!")[1]]
+            label = ws.cell(target.row, 5).value
+            if kind == "overlap":
+                self.assertEqual(ws.cell(target.row, 8).value.split()[0], "overlap")
+            else:
+                self.assertTrue(label.startswith("—"), (kind, label))
+            self.assertEqual(target.value, isx.cell(r, 4).value)                  # same start date/time
         gap_rows = [r for r in ws.iter_rows(values_only=True) if r[4] == "— gap —"]
         self.assertTrue(gap_rows)
         self.assertTrue(all(r[0] and r[1] and r[2] for r in gap_rows))
